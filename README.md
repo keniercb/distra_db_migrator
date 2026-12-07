@@ -74,6 +74,8 @@ curl -X POST http://127.0.0.1:8000/api/v1/datamigrations/run \
 
 ## 5. Pruebas (TDD)
 
+> Pest se resuelve automáticamente a v5 (PHP 8.4/8.5) o v4 (PHP 8.3) según tu versión de PHP; ambas líneas soportan Laravel 13 (`pestphp/pest-plugin-laravel` ^4.1|^5.0).
+
 ```bash
 vendor/bin/pest                      # unitarias + feature (sqlite en memoria; se auto-saltan las de integración)
 docker compose up -d                 # postgres:13 con master sembrado + destino vacío + dm_api
