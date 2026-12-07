@@ -1,0 +1,122 @@
+# API de Migración de Datos Maestros
+
+Migración de datos desde una base de datos **master** (`distra_develop`, esquema `mod_datosmaestros`) hacia **N bases de datos destino**, para un conjunto de tablas configurable, con **log de migraciones en 3 niveles**, patrón **SOLID** y desarrollo **TDD**.
+
+| Campo | Valor |
+| --- | --- |
+| Stack | PHP 8.3–8.5 · Laravel 13.x · PostgreSQL 13+ |
+| Diseño | [docs/diseno_api_migracion_datos_maestros.md](docs/diseno_api_migracion_datos_maestros.md) (versión confirmada por el cliente) |
+| Estrategia de sincronización | Upsert: `INSERT ... ON CONFLICT <conflict_columns> DO UPDATE` |
+| Ejecución | Síncrona (el endpoint espera y devuelve el informe completo) |
+| Autenticación | Ninguna (API en red interna) |
+
+---
+
+## 1. Requisitos
+
+- PHP 8.3+ con extensiones `pdo_pgsql`, `mbstring`, `xml` (recomendado 8.5)
+- Composer 2.x
+- PostgreSQL 13+ accesible para: la BD de la API, la BD master y cada BD destino
+- (Solo tests de integración) Docker con `docker compose`
+
+> **Permisos requeridos**: el usuario de la API sobre cada destino debe ser dueño de las tablas (o superusuario) para ejecutar `ALTER TABLE ... DISABLE TRIGGER ALL` (RF-08). Sobre el master solo necesita `SELECT` (y lectura de `pg_constraint`/`information_schema`).
+
+## 2. Instalación
+
+```bash
+composer install
+cp .env.example .env
+php artisan key:generate
+php artisan migrate        # crea migration_runs / migration_targets / migration_table_results
+php artisan serve          # http://127.0.0.1:8000
+```
+
+Configurar en `.env`:
+
+- `DB_*` — BD de la propia API (log de migraciones).
+- `DM_MASTER_*` — conexión al master.
+- `DM_DEST_<DESTINO>_*` — credenciales de cada destino (una por entrada de `config/data_migration.php`).
+
+## 3. Configuración declarativa (RF-01: añadir = entrada de config, cero código)
+
+`config/data_migration.php`:
+
+- `master` — conexión y esquema del origen.
+- `defaults` — `strategy`, `chunk_size` (500), `sync_sequences`, `disable_triggers`, `statement_timeout`, `concurrency_guard`.
+- `destinations` — un destino = una entrada (`enabled`, `driver`, host/port/db/user/pass por `env`, `schema`). El registro de la conexión Laravel ocurre **en runtime** (`ConfigDestinationRegistry`): no hay que tocar `config/database.php`.
+- `tables` — las **119 tablas con PK del esquema real**, sembradas desde `pg_constraint` del master (incluye las 8 PKs compuestas). `conflict_columns` es opcional; `depends_on` fuerza orden manual.
+- `excluded` — las 4 tablas sin PK (`his_tasa`, `tmp_impproductoerror`, `tmp_indicadorexcel`, `v_idindicador`): no admiten `ON CONFLICT` (RF-12).
+
+Regenerar el bloque `tables` desde el catálogo del master:
+
+```bash
+php artisan data-migration:seed-tables            # reescribe config (revise el diff)
+php artisan data-migration:seed-tables --dry-run  # solo imprime
+```
+
+## 4. Endpoints (prefijo `/api/v1`)
+
+| Método | Ruta | Descripción |
+| --- | --- | --- |
+| POST | `/api/v1/datamigrations/run` | Ejecuta la corrida síncrona y devuelve el informe completo. Payload opcional `{"destinations": [...], "tables": [...]}` (RF-09). 422 si no existen en config; 409 si hay una corrida activa sobre un destino (RF-11). |
+| GET | `/api/v1/datamigrations` | Histórico paginado de corridas. |
+| GET | `/api/v1/datamigrations/{id}` | Detalle 3 niveles: corrida → destinos → resultados por tabla. |
+| GET | `/api/v1/datamigrations/{id}/targets/{key}` | Detalle de un destino dentro de la corrida. |
+| GET | `/api/v1/datamigrations/health` | Conectividad y latencia del master y de cada destino. |
+
+Ejemplo:
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/v1/datamigrations/run \
+  -H 'Content-Type: application/json' \
+  -d '{"destinations": ["sucursal_oeste"], "tables": ["nom_pais", "nom_moneda"]}'
+```
+
+## 5. Pruebas (TDD)
+
+```bash
+vendor/bin/pest                      # unitarias + feature (sqlite en memoria; se auto-saltan las de integración)
+docker compose up -d                 # postgres:13 con master sembrado + destino vacío + dm_api
+vendor/bin/pest tests/Integration    # upsert real, PK compuesta, setval, triggers, pg_constraint
+vendor/bin/pest --coverage           # objetivo ≥ 90 % del paquete Migration (RNF-02)
+```
+
+Variables de integración (`.env` o entorno): `INTEGRATION_MASTER_DSN`, `INTEGRATION_DEST_DSN` (formato DSN de PDO, ver `.env.example`).
+
+## 6. Arquitectura (resumen; detalle en el diseño §4)
+
+```
+app/
+├── Contracts/Migration/            # 8 contratos de dominio (SOLID-D)
+├── DataTransferObjects/Migration/  # TableConfig, DestinationConfig, TableResult, MigrationReport, ...
+├── Models/                         # MigrationRun → MigrationTarget → MigrationTableResult (log 3 niveles)
+├── Repositories/Migration/         # PostgresSourceReader, PostgresDestinationWriter,
+│   │                               # PostgresSequenceSynchronizer, CatalogDependencyResolver,
+│   │                               # ConfigDestinationRegistry, EloquentMigrationLogRepository
+│   └── Fakes/                      # dobles de pruebas (mismos contratos → LSP)
+├── Services/Migration/             # UpsertTableMigrator (Strategy), MigrationOrchestrator
+├── Support/Migration/             # TopologicalSorter (Kahn), AdvisoryLockGuard, TableConfigLoader,
+│                                   # MigrationHealthChecker
+├── Http/ (Controller, Request, Resources) · Providers/MigrationServiceProvider (bindings)
+└── Console/Commands/SeedMigrationTablesCommand
+```
+
+Puntos clave del comportamiento:
+
+1. **Orden topológico** por las FK internas del catálogo del master (`pg_constraint`); las FK cross-schema (31, §2.2) son precondición de plataforma y no ordenan; las autorreferencias (9 árboles) se ignoran (triggers off).
+2. **Transacción por tabla×destino**: `SET LOCAL statement_timeout` → `DISABLE TRIGGER ALL` (DDL transaccional) → upsert por chunks (keyset pagination, generadores) → `setval` de la secuencia → `ENABLE TRIGGER` → commit. Fallo → rollback de la tabla, corrida continúa (RF-05).
+3. **Conteo insert/update por fila** con `RETURNING (xmax = 0)`; JSON native cast para `json/jsonb`.
+4. **Advisory lock por destino** sobre la BD de la API; liberado en `finally`.
+5. **Escalabilidad**: nuevo destino o tabla = entrada de config; nueva estrategia = nueva implementación de `TableMigratorInterface` + binding.
+
+## 7. Operación
+
+- Ejecución síncrona dentro de una petición HTTP: dimensionar `max_execution_time`, `request_terminate_timeout` (PHP-FPM) y el timeout del reverse proxy según el volumen (riesgo #1 del diseño §10). Ampliar `chunk_size` si procede.
+- La extensión futura a Job asíncrono reenvuelve el mismo `MigrationOrchestratorInterface` sin refactor (§4.7).
+- El upsert **no elimina** filas huérfanas del destino (decisión del cliente; contadores origen/destino evidencian divergencias).
+
+## 8. Entregas del hito de implementación
+
+- Código de la API (este repositorio) con suite Pest: unitaria (~fakes), feature e integración PostgreSQL 13 (docker/pgsql-init con subesquema real del dump).
+- Config sembrado con las 119 tablas reales y sus PKs (incluidas las 8 compuestas).
+- `docker-compose.yml` con `postgres:13` para la suite de integración.
