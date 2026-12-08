@@ -20,5 +20,13 @@ return [
             'driver' => 'stderr',
             'level' => env('LOG_LEVEL', 'debug'),
         ],
+        // Trazas de operación del job programado y de las corridas (README §8).
+        'data-migration' => [
+            'driver' => 'daily',
+            'path' => storage_path('logs/data-migration.log'),
+            'level' => env('LOG_LEVEL', 'debug'),
+            'days' => 14,
+            'replace_placeholders' => true,
+        ],
     ],
 ];

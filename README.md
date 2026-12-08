@@ -114,10 +114,46 @@ Puntos clave del comportamiento:
 ## 7. Operación
 
 - Ejecución síncrona dentro de una petición HTTP: dimensionar `max_execution_time`, `request_terminate_timeout` (PHP-FPM) y el timeout del reverse proxy según el volumen (riesgo #1 del diseño §10). Ampliar `chunk_size` si procede.
-- La extensión futura a Job asíncrono reenvuelve el mismo `MigrationOrchestratorInterface` sin refactor (§4.7).
+- El job programado diario (§8) reenvuelve el mismo `MigrationOrchestratorInterface` sin refactor (§4.7 del diseño).
 - El upsert **no elimina** filas huérfanas del destino (decisión del cliente; contadores origen/destino evidencian divergencias).
 
-## 8. Entregas del hito de implementación
+## 8. Job programado diario (00:00)
+
+`App\Jobs\RunScheduledMigration` ejecuta una corrida completa cada día a las **00:00** reenvulviendo el mismo orquestador de la API (§4.7 del diseño). Los **parámetros se especifican dentro del job** (constantes `DEFAULT_*` en `app/Jobs/RunScheduledMigration.php`):
+
+| Parámetro | Valor por defecto | Significado |
+| --- | --- | --- |
+| `DEFAULT_DESTINATIONS` | `['sucursal_oeste', 'sucursal_este']` | Claves de `config/data_migration.php`; `null` = todos los habilitados. |
+| `DEFAULT_TABLES` | `null` | `null` = las 119 tablas habilitadas; o una lista (`['nom_pais', ...]`). |
+| `DEFAULT_TRIGGER` | `schedule:daily-00:00` | Se persiste en `migration_runs.triggered_by` (RF-06). |
+
+El horario se registra en `routes/console.php`: `dailyAt(config('data_migration.schedule.time'))` con `timezone` (`America/Caracas` por defecto), `withoutOverlapping` + `onOneServer` y un interruptor `DM_SCHEDULE_ENABLED`. Despliegue:
+
+```bash
+# Producción: cron por minuto del scheduler (crontab -e)
+* * * * * cd /ruta/al/proyecto && php artisan schedule:run >> /dev/null 2>&1
+
+# Desarrollo (proceso en primer plano)
+php artisan schedule:work
+
+# Disparo manual con otros parámetros (los del job quedan como default)
+php artisan tinker --execute="App\Jobs\RunScheduledMigration::dispatch(['sucursal_este'], ['nom_pais']);"
+```
+
+Modos de ejecución (`.env`):
+
+- **`QUEUE_CONNECTION=sync` (recomendado)**: el job corre inline dentro de `schedule:run`; no se necesita worker.
+- **Cola dedicada**: `QUEUE_CONNECTION=database` y un worker con `php artisan queue:work --queue=data-migration --timeout=0` (el job define `timeout=14400` s como tope).
+
+Observabilidad y garantías:
+
+- `CACHE_STORE` debe soportar **locks** (`database`/`redis`/`memcached`; `file` NO) para `withoutOverlapping`/`onOneServer`.
+- Log de la corrida completo en las 3 tablas (RF-06) con `triggered_by='schedule:daily-00:00'`; trazas de operación en `storage/logs/data-migration.log` (canal `data-migration`, 14 días).
+- Si la corrida termina con tablas fallidas (RF-05: continúa tabla a tabla) o falla entera, el job se marca **fallido** (`failed_jobs`, `ScheduledMigrationIncompleteException`) para alertamiento.
+- El advisory lock por destino (RF-11) evita solapar la corrida diaria con una manual sobre el mismo destino (409).
+- Tests: `tests/Unit/Migration/RunScheduledMigrationTest.php` y `tests/Feature/Migration/ScheduleRegistrationTest.php` (expresión `0 0 * * *`).
+
+## 9. Entregas del hito de implementación
 
 - Código de la API (este repositorio) con suite Pest: unitaria (~fakes), feature e integración PostgreSQL 13 (docker/pgsql-init con subesquema real del dump).
 - Config sembrado con las 119 tablas reales y sus PKs (incluidas las 8 compuestas).

@@ -183,4 +183,14 @@ return [
 
     // Tablas SIN PK: no admiten ON CONFLICT; excluidas por defecto (RF-12).
     'excluded' => ['his_tasa', 'tmp_impproductoerror', 'tmp_indicadorexcel', 'v_idindicador'],
+
+    // Job programado diario (README §8, registrado en routes/console.php).
+    // Los PARÁMETROS de la corrida (destinos/tablas) viven en el propio job:
+    // App\Jobs\RunScheduledMigration (constantes DEFAULT_*).
+    'schedule' => [
+        'enabled'  => env('DM_SCHEDULE_ENABLED', true),
+        'time'     => env('DM_SCHEDULE_TIME', '00:00'),
+        'timezone' => env('DM_SCHEDULE_TIMEZONE', 'America/Caracas'),
+        'queue'    => env('DM_SCHEDULE_QUEUE', 'data-migration'),
+    ],
 ];
