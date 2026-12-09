@@ -129,7 +129,7 @@ it('lanza ScheduledMigrationIncompleteException cuando la corrida termina con ta
 
     // RF-05: la corrida continuó y quedó registrada íntegra en el log de 3 niveles.
     expect($log->storage[1]['run']->status)->toBe('completed_with_errors')
-        ->and($log->storage[1]['targets'][1]->tables_failed)->toBe(1);
+        ->and($log->storage[1]['targets'][1]['target']->tables_failed)->toBe(1);
 
     $logger->shouldHaveReceived('info')->twice();
 });

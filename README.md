@@ -72,6 +72,19 @@ curl -X POST http://127.0.0.1:8000/api/v1/datamigrations/run \
   -d '{"destinations": ["sucursal_oeste"], "tables": ["nom_pais", "nom_moneda"]}'
 ```
 
+### 4.1 Variante CLI (artisan)
+
+`php artisan data-migration:run` ejecuta exactamente la misma corrida que `POST /run` — mismo orquestador (SOLID-D), mismas garantías (RF-05/RF-06/RF-11) — leyendo destinos y tablas **desde la configuración** (`config/data_migration.php`):
+
+```bash
+php artisan data-migration:run                          # todos los destinos y tablas habilitadas en config
+php artisan data-migration:run --destinations=sucursal_oeste,sucursal_este
+php artisan data-migration:run --tables=nom_pais,nom_moneda
+php artisan data-migration:run -v                        # detalle por tabla (fallidas siempre visibles)
+```
+
+Sin opciones migra todo el config; `--destinations`/`--tables` (separadas por coma) solo estrechan el alcance (RF-09), igual que el payload opcional de la API. Exit code `0` = `completed`; `1` = `completed_with_errors`/`failed` o error de config/concurrencia (mensajes limpios, sin stack trace) — ideal para cron y alertamiento. La corrida queda registrada en el log de 3 niveles con `triggered_by='artisan:data-migration:run'` para distinguirla en el histórico de las de API y del job diario. Tests: `tests/Feature/Migration/RunMigrationCommandTest.php`.
+
 ## 5. Pruebas (TDD)
 
 > Pest se resuelve automáticamente a v5 (PHP 8.4/8.5) o v4 (PHP 8.3) según tu versión de PHP; ambas líneas soportan Laravel 13 (`pestphp/pest-plugin-laravel` ^4.1|^5.0).
@@ -100,7 +113,8 @@ app/
 ├── Support/Migration/             # TopologicalSorter (Kahn), AdvisoryLockGuard, TableConfigLoader,
 │                                   # MigrationHealthChecker
 ├── Http/ (Controller, Request, Resources) · Providers/MigrationServiceProvider (bindings)
-└── Console/Commands/SeedMigrationTablesCommand
+├── Jobs/RunScheduledMigration · Console/Commands/ (RunDataMigrationCommand,
+│                                   SeedMigrationTablesCommand)
 ```
 
 Puntos clave del comportamiento:
@@ -113,6 +127,7 @@ Puntos clave del comportamiento:
 
 ## 7. Operación
 
+- Corrida manual por CLI sin HTTP: `php artisan data-migration:run` (§4.1) — sin los timeouts de PHP-FPM/reverse proxy del modo API.
 - Ejecución síncrona dentro de una petición HTTP: dimensionar `max_execution_time`, `request_terminate_timeout` (PHP-FPM) y el timeout del reverse proxy según el volumen (riesgo #1 del diseño §10). Ampliar `chunk_size` si procede.
 - El job programado diario (§8) reenvuelve el mismo `MigrationOrchestratorInterface` sin refactor (§4.7 del diseño).
 - El upsert **no elimina** filas huérfanas del destino (decisión del cliente; contadores origen/destino evidencian divergencias).
