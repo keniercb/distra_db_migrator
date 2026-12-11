@@ -103,6 +103,9 @@ CREATE TABLE "mod_estructuracomp"."nom_filaestruc" (
 ALTER TABLE "mod_estructuracomp"."nom_filaestruc" ADD CONSTRAINT "pk_filaestruc" PRIMARY KEY ("idfila");
 
 ALTER TABLE "mod_datosmaestros"."nom_pais" ADD CONSTRAINT "pk_pais" PRIMARY KEY ("idpais");
+-- Llave natural de nom_pais: necesaria para la variante ON CONFLICT sin id
+-- (omit_columns en config/data_migration.php; ver README §3).
+ALTER TABLE "mod_datosmaestros"."nom_pais" ADD CONSTRAINT "uq_pais_codigopais" UNIQUE ("codigopais");
 ALTER TABLE "mod_datosmaestros"."nom_moneda" ADD CONSTRAINT "pk_moneda1" PRIMARY KEY ("idmoneda");
 ALTER TABLE "mod_datosmaestros"."nom_moneda" ADD CONSTRAINT "fk_pais_moneda" FOREIGN KEY ("idpais") REFERENCES "mod_datosmaestros"."nom_pais" ("idpais") ON DELETE NO ACTION ON UPDATE NO ACTION;
 ALTER TABLE "mod_datosmaestros"."nom_subsistema" ADD CONSTRAINT "pk_subsistema" PRIMARY KEY ("idsubsistema");

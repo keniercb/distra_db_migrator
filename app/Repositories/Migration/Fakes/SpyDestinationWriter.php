@@ -20,6 +20,9 @@ final class SpyDestinationWriter implements DestinationWriterInterface
     /** @var list<array{table: string, rows: int}> */
     public array $calls = [];
 
+    /** @var list<list<array<string, mixed>>> Filas recibidas en cada upsertChunk (para verificar la depuración de columnas). */
+    public array $capturedChunks = [];
+
     public int $disableTriggerCalls = 0;
 
     public int $enableTriggerCalls = 0;
@@ -38,6 +41,7 @@ final class SpyDestinationWriter implements DestinationWriterInterface
     public function upsertChunk(TableConfig $table, DestinationConfig $destination, array $rows): ChunkStats
     {
         $this->calls[] = ['table' => $table->name, 'rows' => count($rows)];
+        $this->capturedChunks[] = $rows;
 
         if ($this->throwOnUpsert !== null) {
             throw $this->throwOnUpsert;

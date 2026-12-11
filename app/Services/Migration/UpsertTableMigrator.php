@@ -13,6 +13,7 @@ use App\DataTransferObjects\Migration\DestinationConfig;
 use App\DataTransferObjects\Migration\TableConfig;
 use App\DataTransferObjects\Migration\TableResult;
 use App\Exceptions\Migration\DestinationTableMissingException;
+use App\Exceptions\Migration\InvalidConflictTargetException;
 use Illuminate\Database\DatabaseManager;
 
 /**
@@ -26,6 +27,11 @@ use Illuminate\Database\DatabaseManager;
  *
  * El DatabaseManager es opcional: ausente, la lógica se ejecuta sin la
  * envoltura de transacción (lo usan los tests unitarios con fakes, §8.2).
+ *
+ * Variante llave natural (TableConfig::omitColumns): el ON CONFLICT apunta a
+ * una llave UNIQUE no-PK y las columnas omitidas (el id del master) no viajan
+ * en el INSERT: las genera la secuencia del destino, pre-sincronizada antes
+ * del bucle para que ningún nextval colisione con ids ya creados en destino.
  */
 final class UpsertTableMigrator implements TableMigratorInterface
 {
@@ -46,11 +52,19 @@ final class UpsertTableMigrator implements TableMigratorInterface
     {
         $startedAt = hrtime(true);
 
+        $configError = $this->validateTableConfig($table);
+        if ($configError !== null) {
+            return TableResult::failed($table->name, $configError, $this->strategy);
+        }
+
         try {
             $this->writer->assertTableExists($table, $destination);
         } catch (DestinationTableMissingException $exception) {
             // Tabla ausente en el destino: skipped, no failed (§5.2).
             return TableResult::skipped($table->name, $exception->getMessage());
+        } catch (InvalidConflictTargetException $exception) {
+            // Conflict target no utilizable (sin UNIQUE exacto o nullable): failed, sin cargar datos.
+            return TableResult::failed($table->name, $exception->getMessage(), $this->strategy);
         }
 
         $events = [];
@@ -68,6 +82,16 @@ final class UpsertTableMigrator implements TableMigratorInterface
                         $this->writer->disableTriggers($table, $destination);
                     }
 
+                    if ($this->syncSequences && $table->hasOmittedColumns()) {
+                        // Pre-sync: el id omitido lo genera la secuencia destino por
+                        // cada insert. Si en destino se insertaron filas a mano con
+                        // ids explícitos, la secuencia puede ir por debajo del
+                        // max(pk) y el primer nextval colisionaría por PK (un
+                        // ON CONFLICT sobre la llave natural no lo captura).
+                        // setval no es transaccional: un rollback dejaría huecos, sin daño.
+                        $this->sequences->synchronize($table, $destination);
+                    }
+
                     $total = new ChunkStats(rowsInserted: 0, rowsUpdated: 0);
                     $chunks = 0;
 
@@ -76,7 +100,7 @@ final class UpsertTableMigrator implements TableMigratorInterface
                             continue;
                         }
 
-                        $total = $total->add($this->writer->upsertChunk($table, $destination, $chunk));
+                        $total = $total->add($this->writer->upsertChunk($table, $destination, $this->stripOmittedColumns($table, $chunk)));
                         $chunks++;
                     }
 
@@ -95,14 +119,15 @@ final class UpsertTableMigrator implements TableMigratorInterface
             /** @var array{0: ChunkStats, 1: int} $stats */
             [$chunkTotals, $chunks] = $stats;
 
-            if ($this->syncSequences && $table->hasCompositeKey()) {
+            if ($this->syncSequences && $table->sequenceColumns() === []) {
                 $events[] = [
                     'level' => 'warning',
                     'code' => 'sequence_sync_skipped',
                     'message' => sprintf(
-                        'La tabla %s tiene PK compuesta (%s): no hay una única secuencia que realinear.',
+                        'La tabla %s no tiene una única columna de secuencia que realinear (conflict_columns: %s; omit_columns: %s).',
                         $table->name,
-                        implode(', ', $table->conflictColumns),
+                        implode(', ', $table->conflictColumns) ?: '(sin conflict_columns)',
+                        implode(', ', $table->omitColumns) ?: '(ninguna)',
                     ),
                 ];
             }
@@ -121,6 +146,71 @@ final class UpsertTableMigrator implements TableMigratorInterface
             // Rollback de la tabla (transacción abortada) y registro del error.
             return TableResult::failed($table->name, $exception->getMessage(), $this->strategy);
         }
+    }
+
+    /**
+     * Errores de configuración declarativa detectables sin tocar la BD
+     * (la tabla queda failed; la corrida continúa, RF-05).
+     */
+    private function validateTableConfig(TableConfig $table): ?string
+    {
+        if ($table->conflictColumns === []) {
+            return sprintf(
+                "La tabla %s no declara conflict_columns: sin ellas no hay ON CONFLICT posible.",
+                $table->name,
+            );
+        }
+
+        $overlap = array_values(array_intersect($table->omitColumns, $table->conflictColumns));
+        if ($overlap !== []) {
+            return sprintf(
+                'Configuración inválida de la tabla %s: omit_columns (%s) no puede intersectar conflict_columns (%s); '
+                .'una columna omitida no viaja al destino y por tanto no puede ser destino del ON CONFLICT.',
+                $table->name,
+                implode(', ', $table->omitColumns),
+                implode(', ', $table->conflictColumns),
+            );
+        }
+
+        return null;
+    }
+
+    /**
+     * Retira del chunk las columnas omit_columns (variante llave natural):
+     * no aparecen ni en el INSERT ni en el SET del DO UPDATE; el destino las
+     * genera con su DEFAULT/secuencia. Falla si una columna omitida no viene
+     * en las filas leídas (typo de config: omitir sería un no-op silencioso).
+     *
+     * @param  list<array<string, mixed>>  $chunk
+     * @return list<array<string, mixed>>
+     */
+    private function stripOmittedColumns(TableConfig $table, array $chunk): array
+    {
+        if (! $table->hasOmittedColumns() || $chunk === []) {
+            return $chunk;
+        }
+
+        $missing = array_values(array_filter(
+            $table->omitColumns,
+            static fn (string $c): bool => ! array_key_exists($c, $chunk[0]),
+        ));
+        if ($missing !== []) {
+            throw new \RuntimeException(sprintf(
+                'La tabla %s declara omit_columns (%s) pero las filas del master no traen esas columnas (%s se esperaba en %s).',
+                $table->name,
+                implode(', ', $table->omitColumns),
+                implode(', ', $missing),
+                implode(', ', array_keys($chunk[0])),
+            ));
+        }
+
+        return array_map(static function (array $row) use ($table): array {
+            foreach ($table->omitColumns as $column) {
+                unset($row[$column]);
+            }
+
+            return $row;
+        }, $chunk);
     }
 
     /**

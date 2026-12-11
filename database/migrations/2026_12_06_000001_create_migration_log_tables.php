@@ -47,6 +47,7 @@ return new class extends Migration
             $table->text('error_message')->nullable();
             $table->timestampTz('started_at')->nullable();
             $table->timestampTz('finished_at')->nullable();
+            $table->timestampsTz();
             $table->bigInteger('duration_ms')->nullable();
             $table->unique(['migration_run_id', 'destination_key']);
             $table->foreign('migration_run_id')->references('id')->on('migration_runs')->onDelete('cascade');
@@ -68,6 +69,7 @@ return new class extends Migration
             $table->jsonb('events')->nullable();
             $table->timestampTz('started_at')->nullable();
             $table->timestampTz('finished_at')->nullable();
+            $table->timestampsTz();
             $table->unique(['migration_target_id', 'table_name']);
             $table->index(['migration_run_id', 'table_name']);
             $table->foreign('migration_run_id')->references('id')->on('migration_runs')->onDelete('cascade');

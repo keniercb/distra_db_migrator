@@ -98,6 +98,7 @@ final class SeedMigrationTablesCommand extends Command
 
         $this->info(sprintf('Sembradas %d tablas en %s.', count($tables), $configPath));
         $this->warn('Revise el diff en git: el bloque \'tables\' fue regenerado desde el catálogo del master.');
+        $this->warn('Las entradas manuales con omit_columns (variante llave natural) NO se preservan: reaplique cualquier omit_columns que haya perdido.');
 
         return self::SUCCESS;
     }

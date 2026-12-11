@@ -216,6 +216,96 @@ it('deshabilita triggers durante la carga y los restaura (RF-08)', function () {
     expect($insertFailed)->toBeTrue();
 });
 
+/**
+ * Siembra una fila local en el destino (con triggers off: el trigger de
+ * prueba de nom_pais hace RAISE en INSERT si está activo).
+ */
+function seedDestinationCountry(int $id, string $code, string $name): void
+{
+    $connection = app('db')->connection('dm_destination_local');
+    $connection->statement('ALTER TABLE "mod_datosmaestros"."nom_pais" DISABLE TRIGGER ALL');
+    $connection->statement(
+        'INSERT INTO "mod_datosmaestros"."nom_pais" ("idpais","nombrepais","codigopais","siglas") VALUES (?, ?, ?, ?)',
+        [$id, $name, $code, substr($code, 0, 2)],
+    );
+    $connection->statement('ALTER TABLE "mod_datosmaestros"."nom_pais" ENABLE TRIGGER ALL');
+}
+
+/**
+ * Variante llave natural: conflict por codigopais y columns omitidas (idpais).
+ */
+function naturalKeyCountryTable(): TableConfig
+{
+    return TableConfig::fromArray('nom_pais', [
+        'conflict_columns' => ['codigopais'],
+        'omit_columns' => ['idpais'],
+    ]);
+}
+
+it('variante sin id: inserta filas nuevas sin colisionar con ids ya ocupados en destino', function () {
+    // Destino ya tiene idpais=1 (MEX local). El master trae Cuba con idpais=1:
+    // en modo clásico colisionaría por PK; omitiendo el id, Cuba entra con id
+    // generado por la secuencia destino y la fila MEX local se actualiza por
+    // codigopais conservando su id.
+    seedDestinationCountry(1, 'MEX', 'Mexico local');
+
+    $result = realMigrator()->migrate(naturalKeyCountryTable(), localDestination());
+
+    $rows = app('db')->connection('dm_destination_local')->select(
+        'SELECT "idpais", "nombrepais", "codigopais" FROM "mod_datosmaestros"."nom_pais" ORDER BY "codigopais"'
+    );
+    $byCode = [];
+    foreach ($rows as $row) {
+        $byCode[$row->codigopais] = $row;
+    }
+
+    expect($result->status)->toBe('ok')
+        ->and($result->rowsRead)->toBe(3)
+        ->and($result->rowsInserted)->toBe(2)   // CUB y ESP nuevas
+        ->and($result->rowsUpdated)->toBe(1)    // MEX existente
+        ->and(count($rows))->toBe(3)
+        ->and((int) $byCode['MEX']->idpais)->toBe(1)        // id destino preservado
+        ->and($byCode['MEX']->nombrepais)->toBe('Mexico')   // actualizado desde el master
+        ->and((int) $byCode['CUB']->idpais)->not->toBe(1);  // generado por la secuencia, sin colisión
+});
+
+it('variante sin id: la actualización conserva el id destino de la fila existente', function () {
+    seedDestinationCountry(99, 'CUB', 'Cuba vieja');
+
+    $result = realMigrator()->migrate(naturalKeyCountryTable(), localDestination());
+
+    $cuba = app('db')->connection('dm_destination_local')->selectOne(
+        'SELECT "idpais", "nombrepais" FROM "mod_datosmaestros"."nom_pais" WHERE "codigopais" = ?',
+        ['CUB'],
+    );
+
+    expect($result->status)->toBe('ok')
+        ->and($result->rowsInserted)->toBe(2)
+        ->and($result->rowsUpdated)->toBe(1)
+        ->and((int) $cuba->idpais)->toBe(99)          // el id del master (1) no viaja
+        ->and($cuba->nombrepais)->toBe('Cuba');
+});
+
+it('variante sin id: sin indice UNIQUE sobre el conflict target la tabla falla sin cargar datos', function () {
+    // nom_moneda no tiene UNIQUE sobre codigoiso: fail-fast claro en vez de
+    // dejar que PostgreSQL aborte la transacción (42P10) a mitad de la carga.
+    $table = TableConfig::fromArray('nom_moneda', [
+        'conflict_columns' => ['codigoiso'],
+        'omit_columns' => ['idmoneda'],
+    ]);
+
+    $result = realMigrator()->migrate($table, localDestination());
+
+    $count = app('db')->connection('dm_destination_local')->scalar(
+        'SELECT COUNT(*) FROM "mod_datosmaestros"."nom_moneda"'
+    );
+
+    expect($result->status)->toBe('failed')
+        ->and($result->errorMessage)->toContain('UNIQUE')
+        ->and($result->errorMessage)->toContain('codigoiso')
+        ->and((int) $count)->toBe(0);
+});
+
 it('ordena topológicamente desde pg_constraint real del master (RF-03)', function () {
     $tables = [
         'nom_pais' => ['conflict_columns' => ['idpais']],

@@ -19,6 +19,11 @@ use Illuminate\Database\DatabaseManager;
  * sec_*, §2.4); el nombre de la secuencia se resuelve desde information_schema.
  * Tablas con PK compuesta o sin secuencia asociada: sin operación (el aviso se
  * registra en los events del resultado de la tabla).
+ *
+ * La columna a realinear se resuelve desde TableConfig::sequenceColumns():
+ * en modo omit_columns es la columna omitida (la PK destino, generada por su
+ * secuencia: el conflict target es una llave natural sin secuencia); en modo
+ * clásico, la PK simple del conflict target.
  */
 final class PostgresSequenceSynchronizer implements SequenceSynchronizerInterface
 {
@@ -29,12 +34,14 @@ final class PostgresSequenceSynchronizer implements SequenceSynchronizerInterfac
 
     public function synchronize(TableConfig $table, DestinationConfig $destination): void
     {
-        if ($table->hasCompositeKey() || $table->conflictColumns === []) {
-            return;
+        foreach ($table->sequenceColumns() as $pkColumn) {
+            $this->synchronizeColumn($table, $destination, $pkColumn);
         }
+    }
 
+    private function synchronizeColumn(TableConfig $table, DestinationConfig $destination, string $pkColumn): void
+    {
         $connection = $this->connection($destination);
-        $pkColumn = $table->conflictColumns[0];
 
         $column = $connection->selectOne(
             <<<'SQL'

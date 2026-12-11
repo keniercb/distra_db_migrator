@@ -9,6 +9,7 @@ use App\DataTransferObjects\Migration\ChunkStats;
 use App\DataTransferObjects\Migration\DestinationConfig;
 use App\DataTransferObjects\Migration\TableConfig;
 use App\Exceptions\Migration\DestinationTableMissingException;
+use App\Exceptions\Migration\InvalidConflictTargetException;
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\DatabaseManager;
 
@@ -95,6 +96,116 @@ final class PostgresDestinationWriter implements DestinationWriterInterface
         if ($exists === null) {
             throw DestinationTableMissingException::missing($table->name, $destination->key);
         }
+
+        // Variante llave natural (omit_columns): ON CONFLICT (columnas no-PK)
+        // exige un indice UNIQUE exacto en destino y columnas NOT NULL.
+        // Se valida aqui (fail-fast, sin cargar datos) en lugar de dejar que
+        // PostgreSQL aborte la tabla a mitad de la transaccion (42P10).
+        if ($table->hasOmittedColumns()) {
+            $this->assertConflictTargetUsable($table, $destination);
+        }
+    }
+
+    /**
+     * Verifica que las conflict_columns existen, son NOT NULL y cubren un
+     * indice UNIQUE no parcial ni de expresion en el destino.
+     *
+     * @throws InvalidConflictTargetException
+     */
+    private function assertConflictTargetUsable(TableConfig $table, DestinationConfig $destination): void
+    {
+        $connection = $this->connection($destination);
+        $conflictColumns = array_values($table->conflictColumns);
+
+        $placeholders = implode(', ', array_fill(0, count($conflictColumns), '?'));
+        $columnRows = $connection->select(
+            "SELECT column_name, is_nullable FROM information_schema.columns
+             WHERE table_schema = ? AND table_name = ? AND column_name IN ({$placeholders})",
+            [$destination->schema, $table->name, ...$conflictColumns],
+        );
+
+        $byName = [];
+        foreach ($columnRows as $row) {
+            $byName[(string) $row->column_name] = (string) $row->is_nullable;
+        }
+
+        $missing = array_values(array_filter(
+            $conflictColumns,
+            static fn (string $c): bool => ! isset($byName[$c]),
+        ));
+        if ($missing !== []) {
+            throw InvalidConflictTargetException::missingColumns($table->name, $destination->key, $missing);
+        }
+
+        $nullable = array_values(array_filter(
+            $conflictColumns,
+            static fn (string $c): bool => strtoupper($byName[$c]) === 'YES',
+        ));
+        if ($nullable !== []) {
+            throw InvalidConflictTargetException::nullableColumns($table->name, $destination->key, $nullable);
+        }
+
+        $uniqueIndexes = $connection->select(
+            <<<'SQL'
+            SELECT (
+                SELECT array_agg(a.attname::text ORDER BY k.ord)
+                FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+            ) AS cols
+            FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = ?
+              AND c.relname = ?
+              AND i.indisunique
+              AND i.indpred IS NULL
+              AND i.indexprs IS NULL
+            SQL,
+            [$destination->schema, $table->name],
+        );
+
+        $wanted = $conflictColumns;
+        sort($wanted, SORT_STRING);
+
+        foreach ($uniqueIndexes as $index) {
+            $cols = self::parsePostgresTextArray($index->cols ?? null);
+            if ($cols === null) {
+                continue;
+            }
+            sort($cols, SORT_STRING);
+            if ($cols === $wanted) {
+                return; // indice UNIQUE exacto encontrado
+            }
+        }
+
+        throw InvalidConflictTargetException::noUniqueIndex($table->name, $destination->key, $conflictColumns);
+    }
+
+    /**
+     * Normaliza un text[] de PostgreSQL (array PHP o literal "{a,b}" de PDO).
+     *
+     * @return list<string>|null
+     */
+    private static function parsePostgresTextArray(mixed $value): ?array
+    {
+        if (is_array($value)) {
+            return array_map(static fn (mixed $v): string => (string) $v, $value);
+        }
+
+        if (! is_string($value) || $value === '' || $value === '{}') {
+            return null;
+        }
+
+        $inner = trim($value, '{}');
+        if ($inner === '') {
+            return null;
+        }
+
+        // Nombres de columna del esquema (minúsculas, dígitos, guion bajo): sin comillas ni comas internas.
+        return array_values(array_filter(array_map(
+            static fn (string $v): string => trim($v, '"'),
+            explode(',', $inner),
+        ), static fn (string $v): bool => $v !== ''));
     }
 
     public function disableTriggers(TableConfig $table, DestinationConfig $destination): void

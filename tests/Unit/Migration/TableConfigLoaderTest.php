@@ -22,6 +22,28 @@ it('carga todas las tablas configuradas en el orden del config', function () {
         ->and($tables['nom_moneda']->dependsOn)->toBe(['nom_pais']);
 });
 
+it('carga omit_columns (columnas que no viajan al destino)', function () {
+    config([
+        'data_migration.tables' => [
+            'nom_pais' => [
+                'conflict_columns' => ['codigopais'],
+                'omit_columns' => ['idpais'],
+            ],
+        ],
+        'data_migration.excluded' => [],
+    ]);
+
+    $tables = (new TableConfigLoader())->all();
+
+    expect($tables['nom_pais'])->toBeInstanceOf(TableConfig::class)
+        ->and($tables['nom_pais']->conflictColumns)->toBe(['codigopais'])
+        ->and($tables['nom_pais']->omitColumns)->toBe(['idpais'])
+        ->and($tables['nom_pais']->hasOmittedColumns())->toBeTrue()
+        ->and($tables['nom_pais']->toArray()['omit_columns'])->toBe(['idpais'])
+        // En modo omit, la secuencia a realinear es la de la columna omitida (la PK destino), no la del conflict.
+        ->and($tables['nom_pais']->sequenceColumns())->toBe(['idpais']);
+});
+
 it('excluye del listado las tablas sin PK (RF-12)', function () {
     config([
         'data_migration.tables' => [

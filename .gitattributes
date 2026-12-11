@@ -1,0 +1,3 @@
+# Los scripts de inicialización de Docker se ejecutan dentro del contenedor
+# Linux: con CRLF el entrypoint no puede ejecutarlos ("required file not found").
+*.sh text eol=lf

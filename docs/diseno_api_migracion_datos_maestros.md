@@ -599,6 +599,7 @@ Notas de diseño:
 - `ConfigDestinationRegistry` registra en runtime cada destino como conexión Laravel (`DatabaseConnectionFactory`), de modo que **no** hay que tocar `config/database.php` por cada destino.
 - `depends_on: []` opcional por tabla para forzar orden manual cuando el negocio lo requiera (la resolución automática por FK es el default).
 - El listado completo de tablas con PK del esquema (119) puede sembrarse desde el propio catálogo del master en el hito M3.
+- **Variante llave natural (`omit_columns`)**: una tabla puede declarar el conflict target sobre una llave UNIQUE no-PK y listar en `omit_columns` las columnas que no viajan desde el master (típicamente el `id`), para cuando el destino ya tiene filas con ids que colisionarían con los del master. Las inserciones reciben el id de la secuencia destino (pre-sincronizada al `max(pk)` antes de cargar) y las actualizaciones conservan el id destino existente. Precondiciones: UNIQUE exacto `NOT NULL` sobre las conflict columns en destino (validado fail-fast) y que ninguna otra tabla migrable referencie a esta por el id omitido (solo tablas hoja: con hijas, las FK quedarían apuntando a ids del master). El re-seed con `data-migration:seed-tables` no preserva estas entradas manuales.
 
 ---
 

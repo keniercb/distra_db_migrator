@@ -45,6 +45,17 @@ Configurar en `.env`:
 - `defaults` — `strategy`, `chunk_size` (500), `sync_sequences`, `disable_triggers`, `statement_timeout`, `concurrency_guard`.
 - `destinations` — un destino = una entrada (`enabled`, `driver`, host/port/db/user/pass por `env`, `schema`). El registro de la conexión Laravel ocurre **en runtime** (`ConfigDestinationRegistry`): no hay que tocar `config/database.php`.
 - `tables` — las **119 tablas con PK del esquema real**, sembradas desde `pg_constraint` del master (incluye las 8 PKs compuestas). `conflict_columns` es opcional; `depends_on` fuerza orden manual.
+
+  **Variante llave natural (`omit_columns`)**: si en la BD destino ya existen filas con `id`s ocupados que colisionarían con los del master, puede declararse el conflicto por una llave UNIQUE no-PK y omitir el `id` del master en el `INSERT` (lo genera la secuencia destino, pre-sincronizada a `max(pk)` antes de cargar):
+
+  ```php
+  'nom_pais' => [
+      'conflict_columns' => ['codigopais'], // UNIQUE en destino, NOT NULL
+      'omit_columns'     => ['idpais'],     // no viaja; lo genera la secuencia destino
+  ],
+  ```
+
+  Las filas nuevas entran con id destino nuevo; las existentes (misma llave natural) se actualizan conservando su id. Precondiciones: índice UNIQUE exacto sobre las `conflict_columns` en destino (se valida con fail-fast antes de cargar) y columnas `NOT NULL` (NULL rompería la paginación keyset y nunca conflictuaría). **Restricción**: solo tablas hoja — si otra tabla migrable referencia a esta por el id omitido, sus FK seguirían apuntando a los ids del master y la integridad quedaría corrupta sin error (los triggers están off durante la carga). Un re-seed con `data-migration:seed-tables` no preserva `omit_columns`: reaplicar a mano tras revisar el diff.
 - `excluded` — las 4 tablas sin PK (`his_tasa`, `tmp_impproductoerror`, `tmp_indicadorexcel`, `v_idindicador`): no admiten `ON CONFLICT` (RF-12).
 
 Regenerar el bloque `tables` desde el catálogo del master:
